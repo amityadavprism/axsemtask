@@ -1,44 +1,43 @@
 # Orbit
 
-React/Vite dashboard with MongoDB-backed email verification, sign-in, password reset, role-based access, Cloudinary profile photos, and Gmail OAuth2 email delivery.
+React/Vite frontend and Express/MongoDB backend kept as separate applications.
 
 ## Run locally
 
-Use two terminals from the project root:
+Start the backend in one terminal:
 
 ```sh
-npm --prefix backend install
-npm --prefix frontend install
-npm run dev:backend
+cd backend
+npm install
+npm run dev
 ```
 
-In the second terminal:
+Start the frontend in another terminal:
 
 ```sh
-npm run dev:frontend
+cd frontend
+npm install
+npm run dev
 ```
 
-Set the backend values in `backend/.env`. The Vite development server proxies `/api` to `http://localhost:5000`.
+The frontend's `/api` requests are proxied to the local backend at `http://localhost:5000` by Vite.
 
-## Deploy to Vercel
+## Deploy separately
 
-Import the repository into Vercel with the **project root** as the Root Directory. `vercel.json` builds the frontend and routes API calls to the serverless function under `api/`; client-side paths such as `/dashboard`, `/profile`, and `/admin` load through the SPA fallback.
+### Frontend on Vercel
 
-Add these environment variables in Vercel Project Settings for Production and Preview as needed:
+Create a Vercel project with **Root Directory** set to `frontend`. Its `vercel.json` builds the Vite app into `dist` and serves client-side routes such as `/dashboard` and `/profile`.
 
-- `MONGO_URI`
-- `ADMIN_EMAILS` (comma-separated email addresses to promote to admin)
-- `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`
-- `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, `GMAIL_USER`
-- `OTP_SECRET` (optional; if omitted, a stable key is derived from `MONGO_URI`)
-- `VITE_API_URL=/api` (optional; this is the frontend default)
+Set this frontend project environment variable to the public URL of the deployed backend:
 
-Do not add secrets with a `VITE_` prefix. Only browser-safe configuration belongs in frontend variables. The Cloudinary API secret stays in the serverless API.
-
-MongoDB must accept connections from the deployed Vercel function. Vercel does not load local `.env` files; configure the values in Project Settings, then redeploy after changing them.
-
-## Build locally
-
-```sh
-npm run build
+```text
+VITE_API_URL=https://your-backend-host.example.com/api
 ```
+
+Redeploy the frontend after adding or changing the variable.
+
+### Backend on a Node.js host
+
+Deploy the `backend` folder as a persistent Node.js web service. Use `npm install` as the build/install command and `npm start` as the start command. The service listens on `PORT` (default `5000`). Set `CLIENT_ORIGIN` to the Vercel frontend URL.
+
+Add the remaining backend variables from `backend/.env.example` to the backend host's environment settings. Do not put Cloudinary, Gmail, or MongoDB secrets in frontend variables.
