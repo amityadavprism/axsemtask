@@ -15,23 +15,68 @@ const otpLifetime = 10 * 60 * 1000
 const otpSecret = process.env.OTP_SECRET || process.env.MONGO_URI || crypto.randomBytes(32).toString('hex')
 const gmailOAuthReady = Boolean(process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET && process.env.GMAIL_REFRESH_TOKEN && process.env.GMAIL_USER)
 const smtpReady = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS && process.env.MAIL_FROM)
-const gmailMailer = gmailOAuthReady ? nodemailer.createTransport({
-    service: 'gmail',
-    auth: {
-        type: 'OAuth2',
-        user: process.env.GMAIL_USER,
-        clientId: process.env.GMAIL_CLIENT_ID,
-        clientSecret: process.env.GMAIL_CLIENT_SECRET,
-        refreshToken: process.env.GMAIL_REFRESH_TOKEN,
-    },
-}) : null
 const smtpMailer = smtpReady ? nodemailer.createTransport({
     host: process.env.SMTP_HOST,
     port: Number(process.env.SMTP_PORT) || 587,
     secure: String(process.env.SMTP_SECURE).toLowerCase() === 'true',
     auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
 }) : null
-const mailerReady = Boolean(gmailMailer || smtpMailer)
+const mailerReady = Boolean(gmailOAuthReady || smtpMailer)
+let gmailSenderVerified = false
+
+async function sendWithGmailApi(message) {
+    const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+            client_id: process.env.GMAIL_CLIENT_ID,
+            client_secret: process.env.GMAIL_CLIENT_SECRET,
+            refresh_token: process.env.GMAIL_REFRESH_TOKEN,
+            grant_type: 'refresh_token',
+        }),
+    })
+    const tokenData = await tokenResponse.json()
+    if (!tokenResponse.ok || !tokenData.access_token) {
+        throw new Error(`Google OAuth token request failed (${tokenResponse.status}): ${tokenData.error || 'No access token returned.'}`)
+    }
+
+    if (!gmailSenderVerified) {
+        const profileResponse = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+            headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        })
+        const profile = await profileResponse.json()
+        if (!profileResponse.ok) {
+            throw new Error(`Could not verify the Gmail OAuth account (${profileResponse.status}): ${profile.error?.message || 'Gmail API profile request failed.'}`)
+        }
+        if (String(profile.emailAddress || '').toLowerCase() !== String(process.env.GMAIL_USER || '').toLowerCase()) {
+            throw new Error('GMAIL_USER does not match the Gmail account linked to GMAIL_REFRESH_TOKEN.')
+        }
+        gmailSenderVerified = true
+    }
+
+    const mimeMessage = [
+        `From: Orbit <${process.env.GMAIL_USER}>`,
+        `To: ${message.to}`,
+        `Subject: ${message.subject}`,
+        'MIME-Version: 1.0',
+        'Content-Type: text/html; charset=UTF-8',
+        'Content-Transfer-Encoding: 7bit',
+        '',
+        message.html,
+    ].join('\r\n')
+    const sendResponse = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+        method: 'POST',
+        headers: {
+            Authorization: `Bearer ${tokenData.access_token}`,
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ raw: Buffer.from(mimeMessage).toString('base64url') }),
+    })
+    if (!sendResponse.ok) {
+        const details = await sendResponse.json().catch(() => ({}))
+        throw new Error(`Gmail API rejected the message (${sendResponse.status}): ${details.error?.message || 'Unknown Gmail API error.'}`)
+    }
+}
 
 function normalizeEmail(value) {
     return typeof value === 'string' ? value.trim().toLowerCase() : ''
@@ -119,13 +164,13 @@ async function sendOtp(email, purpose) {
         }
 
     try {
-        if (gmailMailer) {
+        if (gmailOAuthReady) {
             try {
-                await gmailMailer.sendMail({ ...message, from: `Orbit <${process.env.GMAIL_USER}>` })
+                await sendWithGmailApi(message)
                 return
             } catch (oauthError) {
                 if (!smtpMailer) throw oauthError
-                console.error('Gmail OAuth2 delivery failed; trying SMTP fallback:', oauthError.message)
+                console.error('Gmail API delivery failed; trying SMTP fallback:', oauthError.message)
             }
         }
         if (smtpMailer) {
