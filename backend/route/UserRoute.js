@@ -15,7 +15,7 @@ const otpLifetime = 10 * 60 * 1000
 const otpSecret = process.env.OTP_SECRET || process.env.MONGO_URI || crypto.randomBytes(32).toString('hex')
 const gmailOAuthReady = Boolean(process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET && process.env.GMAIL_REFRESH_TOKEN && process.env.GMAIL_USER)
 const smtpReady = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS && process.env.MAIL_FROM)
-const mailer = gmailOAuthReady ? nodemailer.createTransport({
+const gmailMailer = gmailOAuthReady ? nodemailer.createTransport({
     service: 'gmail',
     auth: {
         type: 'OAuth2',
@@ -24,12 +24,14 @@ const mailer = gmailOAuthReady ? nodemailer.createTransport({
         clientSecret: process.env.GMAIL_CLIENT_SECRET,
         refreshToken: process.env.GMAIL_REFRESH_TOKEN,
     },
-}) : smtpReady ? nodemailer.createTransport({
+}) : null
+const smtpMailer = smtpReady ? nodemailer.createTransport({
     host: process.env.SMTP_HOST,
     port: Number(process.env.SMTP_PORT) || 587,
     secure: String(process.env.SMTP_SECURE).toLowerCase() === 'true',
     auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
 }) : null
+const mailerReady = Boolean(gmailMailer || smtpMailer)
 
 function normalizeEmail(value) {
     return typeof value === 'string' ? value.trim().toLowerCase() : ''
@@ -108,14 +110,29 @@ async function sendOtp(email, purpose) {
         { upsert: true, new: true, setDefaultsOnInsert: true },
     )
 
-    try {
-        await mailer.sendMail({
+    const message = {
             from: process.env.MAIL_FROM || `Orbit <${process.env.GMAIL_USER}>`,
             to: email,
             subject: purpose === 'verify' ? 'Verify your Orbit email' : 'Reset your Orbit password',
             text: `Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is ${code}. It expires in 10 minutes.`,
             html: `<p>Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is:</p><p style="font-size:24px;font-weight:bold;letter-spacing:6px">${code}</p><p>This code expires in 10 minutes.</p>`,
-        })
+        }
+
+    try {
+        if (gmailMailer) {
+            try {
+                await gmailMailer.sendMail({ ...message, from: `Orbit <${process.env.GMAIL_USER}>` })
+                return
+            } catch (oauthError) {
+                if (!smtpMailer) throw oauthError
+                console.error('Gmail OAuth2 delivery failed; trying SMTP fallback:', oauthError.message)
+            }
+        }
+        if (smtpMailer) {
+            await smtpMailer.sendMail(message)
+            return
+        }
+        throw new Error('Email delivery is not configured.')
     } catch (error) {
         await OtpChallenge.deleteOne({ email, purpose })
         throw error
@@ -191,7 +208,7 @@ router.post('/signup', async(req, res) => {
     if (!validPassword(password)) {
         return res.status(400).json({ message: 'Password must be between 8 and 128 characters.' })
     }
-    if (!mailer) return res.status(503).json({ message: 'Email delivery is not configured. Add Gmail OAuth2 or SMTP settings in backend/.env.' })
+    if (!mailerReady) return res.status(503).json({ message: 'Email delivery is not configured on the backend host.' })
 
     const existingUser = await User.findOne({ email })
     if (existingUser) {
@@ -211,7 +228,7 @@ router.post('/signup', async(req, res) => {
         } catch (error) {
             await User.deleteOne({ _id: user.id })
             console.error('Verification email could not be sent:', error.message)
-            return res.status(error.status || 502).json({ message: error.status ? error.message : 'Could not send the verification email. Check SMTP settings and try again.' })
+            return res.status(error.status || 502).json({ message: error.status ? error.message : 'Email delivery failed. Check Gmail OAuth2 or SMTP settings in the backend host logs.' })
         }
         return res.status(201).json({ message: 'A 4-digit verification code was sent to your email.' })
     } catch (error) {
@@ -297,7 +314,7 @@ router.post('/resend-verification', async(req, res) => {
     const body = req.body || {}
     const email = normalizeEmail(body.email)
     if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
-    if (!mailer) return res.status(503).json({ message: 'Email delivery is not configured. Add Gmail OAuth2 or SMTP settings in backend/.env.' })
+    if (!mailerReady) return res.status(503).json({ message: 'Email delivery is not configured on the backend host.' })
 
     const user = await User.findOne({ email })
     if (user && !user.emailVerified) {
@@ -315,7 +332,7 @@ router.post('/forgot-password', async(req, res) => {
     const body = req.body || {}
     const email = normalizeEmail(body.email)
     if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
-    if (!mailer) return res.status(503).json({ message: 'Email delivery is not configured. Add Gmail OAuth2 or SMTP settings in backend/.env.' })
+    if (!mailerReady) return res.status(503).json({ message: 'Email delivery is not configured on the backend host.' })
 
     const user = await User.findOne({ email, emailVerified: true })
     if (user) {
