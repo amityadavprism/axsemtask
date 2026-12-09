@@ -1,0 +1,406 @@
+const crypto = require('node:crypto')
+const { promisify } = require('node:util')
+const express = require('express')
+const nodemailer = require('nodemailer')
+const { createHash } = require('node:crypto')
+const User = require('../model/UserModel')
+
+const router = express.Router()
+const scrypt = promisify(crypto.scrypt)
+const sessions = new Map()
+const otpChallenges = new Map()
+const otpRequests = new Map()
+const sessionLifetime = 7 * 24 * 60 * 60 * 1000
+const otpLifetime = 10 * 60 * 1000
+const otpSecret = process.env.OTP_SECRET || crypto.randomBytes(32).toString('hex')
+const gmailOAuthReady = Boolean(process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET && process.env.GMAIL_REFRESH_TOKEN && process.env.GMAIL_USER)
+const smtpReady = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS && process.env.MAIL_FROM)
+const mailer = gmailOAuthReady ? nodemailer.createTransport({
+    service: 'gmail',
+    auth: {
+        type: 'OAuth2',
+        user: process.env.GMAIL_USER,
+        clientId: process.env.GMAIL_CLIENT_ID,
+        clientSecret: process.env.GMAIL_CLIENT_SECRET,
+        refreshToken: process.env.GMAIL_REFRESH_TOKEN,
+    },
+}) : smtpReady ? nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: Number(process.env.SMTP_PORT) || 587,
+    secure: String(process.env.SMTP_SECURE).toLowerCase() === 'true',
+    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+}) : null
+
+function normalizeEmail(value) {
+    return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
+function emailIsValid(email) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 254
+}
+
+function validPassword(password) {
+    return typeof password === 'string' && password.length >= 8 && password.length <= 128
+}
+
+async function hashPassword(password) {
+    const salt = crypto.randomBytes(16).toString('hex')
+    const hash = await scrypt(password, salt, 64)
+    return `${salt}:${hash.toString('hex')}`
+}
+
+async function passwordMatches(password, storedHash) {
+    if (typeof storedHash !== 'string') return false
+    const [salt, hash] = storedHash.split(':')
+    if (!salt || !hash) return false
+    const expected = Buffer.from(hash, 'hex')
+    const actual = await scrypt(password, salt, expected.length)
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
+}
+
+function publicUser(user) {
+    return {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role || 'user',
+        avatarUrl: user.avatarUrl || '',
+        mobile: user.mobile || '',
+        bio: user.bio || '',
+        createdAt: user.createdAt,
+    }
+}
+
+function createSession(userId) {
+    const token = crypto.randomBytes(32).toString('hex')
+    sessions.set(token, { userId: String(userId), expiresAt: Date.now() + sessionLifetime })
+    return token
+}
+
+function otpKey(email, purpose) {
+    return `${purpose}:${email}`
+}
+
+function hashOtp(key, code) {
+    return crypto.createHmac('sha256', otpSecret).update(`${key}:${code}`).digest()
+}
+
+async function sendOtp(email, purpose) {
+    const now = Date.now()
+    const recent = (otpRequests.get(email) || []).filter((time) => now - time < 15 * 60 * 1000)
+    if (recent.length >= 5) {
+        const error = new Error('Too many codes requested. Please try again in 15 minutes.')
+        error.status = 429
+        throw error
+    }
+
+    const key = otpKey(email, purpose)
+    const code = String(crypto.randomInt(0, 10000)).padStart(4, '0')
+    otpChallenges.set(key, { hash: hashOtp(key, code), expiresAt: now + otpLifetime, attempts: 0 })
+    recent.push(now)
+    otpRequests.set(email, recent)
+
+    try {
+        await mailer.sendMail({
+            from: process.env.MAIL_FROM || `Orbit <${process.env.GMAIL_USER}>`,
+            to: email,
+            subject: purpose === 'verify' ? 'Verify your Orbit email' : 'Reset your Orbit password',
+            text: `Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is ${code}. It expires in 10 minutes.`,
+            html: `<p>Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is:</p><p style="font-size:24px;font-weight:bold;letter-spacing:6px">${code}</p><p>This code expires in 10 minutes.</p>`,
+        })
+    } catch (error) {
+        otpChallenges.delete(key)
+        throw error
+    }
+}
+
+function verifyOtp(email, purpose, code) {
+    const key = otpKey(email, purpose)
+    const challenge = otpChallenges.get(key)
+    if (!challenge) return { error: 'Request a new 4-digit code first.' }
+    if (Date.now() > challenge.expiresAt) {
+        otpChallenges.delete(key)
+        return { error: 'That code has expired. Request a new one.' }
+    }
+    if (challenge.attempts >= 5) {
+        otpChallenges.delete(key)
+        return { error: 'Too many incorrect attempts. Request a new code.' }
+    }
+
+    challenge.attempts += 1
+    const providedHash = hashOtp(key, code)
+    if (!crypto.timingSafeEqual(providedHash, challenge.hash)) {
+        if (challenge.attempts >= 5) {
+            otpChallenges.delete(key)
+            return { error: 'Too many incorrect attempts. Request a new code.' }
+        }
+        return { error: 'That code is incorrect. Check it and try again.' }
+    }
+    otpChallenges.delete(key)
+    return { verified: true }
+}
+
+async function requireSession(req, res, next) {
+    const authorization = req.get('authorization') || ''
+    const token = authorization.replace(/^Bearer\s+/i, '')
+    const session = token && sessions.get(token)
+    if (!session || Date.now() > session.expiresAt) {
+        if (token) sessions.delete(token)
+        return res.status(401).json({ message: 'Please sign in again to continue.' })
+    }
+
+    const user = await User.findById(session.userId)
+    if (!user) {
+        sessions.delete(token)
+        return res.status(401).json({ message: 'Please sign in again to continue.' })
+    }
+    req.authUser = user
+    req.sessionToken = token
+    return next()
+}
+
+function requireRole(role) {
+    return (req, res, next) => {
+        if (!req.authUser || req.authUser.role !== role) {
+            return res.status(403).json({ message: 'You do not have access to this page.' })
+        }
+        return next()
+    }
+}
+
+router.post('/signup', async(req, res) => {
+    const body = req.body || {}
+    const name = typeof body.name === 'string' ? body.name.trim() : ''
+    const email = normalizeEmail(body.email)
+    const password = body.password
+
+    if (name.length < 2 || name.length > 80) {
+        return res.status(400).json({ message: 'Name must be between 2 and 80 characters.' })
+    }
+    if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
+    if (!validPassword(password)) {
+        return res.status(400).json({ message: 'Password must be between 8 and 128 characters.' })
+    }
+    if (!mailer) return res.status(503).json({ message: 'Email delivery is not configured. Add Gmail OAuth2 or SMTP settings in backend/.env.' })
+
+    const existingUser = await User.findOne({ email })
+    if (existingUser) {
+        return res.status(409).json({
+            message: existingUser.emailVerified ?
+                'An account with this email already exists. Sign in instead.' : 'This account is waiting for email verification. Sign in to resend the code.'
+        })
+    }
+
+    const passwordHash = await hashPassword(password)
+    try {
+        const adminEmails = (process.env.ADMIN_EMAILS || '').split(',').map(normalizeEmail).filter(Boolean)
+        const role = adminEmails.includes(email) ? 'admin' : 'user'
+        const user = await User.create({ name, email, passwordHash, role, emailVerified: false })
+        try {
+            await sendOtp(email, 'verify')
+        } catch (error) {
+            await User.deleteOne({ _id: user.id })
+            console.error('Verification email could not be sent:', error.message)
+            return res.status(error.status || 502).json({ message: error.status ? error.message : 'Could not send the verification email. Check SMTP settings and try again.' })
+        }
+        return res.status(201).json({ message: 'A 4-digit verification code was sent to your email.' })
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(409).json({ message: 'An account with this email already exists. Sign in instead.' })
+        }
+        throw error
+    }
+})
+
+router.post('/login', async(req, res) => {
+    const body = req.body || {}
+    const email = normalizeEmail(body.email)
+    const password = body.password
+
+    if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
+    if (typeof password !== 'string' || password.length === 0 || password.length > 128) {
+        return res.status(400).json({ message: 'Enter a password with no more than 128 characters.' })
+    }
+
+    const user = await User.findOne({ email }).select('+passwordHash')
+    if (!user || !(await passwordMatches(password, user.passwordHash))) {
+        return res.status(401).json({ message: 'Email or password is incorrect.' })
+    }
+    if (!user.emailVerified) {
+        return res.status(403).json({ code: 'EMAIL_NOT_VERIFIED', message: 'Please verify your email before signing in.' })
+    }
+
+    const adminEmails = (process.env.ADMIN_EMAILS || '').split(',').map(normalizeEmail).filter(Boolean)
+    if (adminEmails.includes(email) && user.role !== 'admin') {
+        user.role = 'admin'
+        await user.save()
+    }
+
+    const token = createSession(user.id)
+    return res.json({ message: 'Signed in successfully.', user: publicUser(user), token })
+})
+
+router.get('/me', requireSession, (_req, res) => {
+    return res.json({ user: publicUser(_req.authUser) })
+})
+
+router.get('/search', requireSession, (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : ''
+    const user = req.authUser
+    const matches = query && `${user.name} ${user.email}`.toLowerCase().includes(query) ? [publicUser(user)] : []
+    return res.json({ users: matches })
+})
+
+router.get('/admin', requireSession, requireRole('admin'), (_req, res) => {
+    return res.json({ message: 'Administrator access is active.' })
+})
+
+router.post('/cloudinary-signature', requireSession, (req, res) => {
+    const { CLOUDINARY_CLOUD_NAME: cloudName, CLOUDINARY_API_KEY: apiKey, CLOUDINARY_API_SECRET: apiSecret } = process.env
+    if (!cloudName || !apiKey || !apiSecret) {
+        return res.status(503).json({ message: 'Cloudinary is not configured on the server.' })
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000)
+    const folder = `profile-photos/${req.authUser.id}`
+    const params = `folder=${folder}&timestamp=${timestamp}`
+    const signature = createHash('sha1').update(`${params}${apiSecret}`).digest('hex')
+    return res.json({ cloudName, apiKey, timestamp, folder, signature })
+})
+
+router.post('/verify-email', async(req, res) => {
+    const body = req.body || {}
+    const email = normalizeEmail(body.email)
+    const code = typeof body.code === 'string' ? body.code.trim() : ''
+    if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
+    if (!/^\d{4}$/.test(code)) return res.status(400).json({ message: 'Enter the 4-digit verification code.' })
+
+    const result = verifyOtp(email, 'verify', code)
+    if (!result.verified) return res.status(400).json({ message: result.error })
+    const user = await User.findOneAndUpdate({ email }, { emailVerified: true }, { new: true })
+    if (!user) return res.status(400).json({ message: 'No account found for this email. Create an account first.' })
+    const token = createSession(user.id)
+    return res.json({ message: 'Email verified successfully.', user: publicUser(user), token })
+})
+
+router.post('/resend-verification', async(req, res) => {
+    const body = req.body || {}
+    const email = normalizeEmail(body.email)
+    if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
+    if (!mailer) return res.status(503).json({ message: 'Email delivery is not configured. Add Gmail OAuth2 or SMTP settings in backend/.env.' })
+
+    const user = await User.findOne({ email })
+    if (user && !user.emailVerified) {
+        try {
+            await sendOtp(email, 'verify')
+        } catch (error) {
+            console.error('Verification email could not be sent:', error.message)
+            return res.status(error.status || 502).json({ message: error.status ? error.message : 'Could not send the verification email. Try again later.' })
+        }
+    }
+    return res.json({ message: 'If this address has an unverified account, a new code has been sent.' })
+})
+
+router.post('/forgot-password', async(req, res) => {
+    const body = req.body || {}
+    const email = normalizeEmail(body.email)
+    if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
+    if (!mailer) return res.status(503).json({ message: 'Email delivery is not configured. Add Gmail OAuth2 or SMTP settings in backend/.env.' })
+
+    const user = await User.findOne({ email, emailVerified: true })
+    if (user) {
+        try {
+            await sendOtp(email, 'reset')
+        } catch (error) {
+            console.error('Password reset email could not be sent:', error.message)
+            return res.status(error.status || 502).json({ message: error.status ? error.message : 'Could not send the reset email. Try again later.' })
+        }
+    }
+    return res.json({ message: 'If a verified account exists for this address, a reset code has been sent.' })
+})
+
+router.post('/reset-password', async(req, res) => {
+    const body = req.body || {}
+    const email = normalizeEmail(body.email)
+    const code = typeof body.code === 'string' ? body.code.trim() : ''
+    const password = body.password
+    if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
+    if (!/^\d{4}$/.test(code)) return res.status(400).json({ message: 'Enter the 4-digit reset code.' })
+    if (!validPassword(password)) {
+        return res.status(400).json({ message: 'Password must be between 8 and 128 characters.' })
+    }
+
+    const result = verifyOtp(email, 'reset', code)
+    if (!result.verified) return res.status(400).json({ message: result.error })
+    const user = await User.findOne({ email, emailVerified: true })
+    if (!user) return res.status(400).json({ message: 'Could not reset password for this account.' })
+    user.passwordHash = await hashPassword(password)
+    await user.save()
+    for (const [token, session] of sessions) {
+        if (session.userId === String(user.id)) sessions.delete(token)
+    }
+    return res.json({ message: 'Password reset successfully. Sign in with your new password.' })
+})
+
+router.patch('/me', requireSession, async(req, res) => {
+    const body = req.body || {}
+    const name = typeof body.name === 'string' ? body.name.trim() : ''
+    const email = normalizeEmail(body.email)
+    const mobile = typeof body.mobile === 'string' ? body.mobile.trim() : ''
+    const bio = typeof body.bio === 'string' ? body.bio.trim() : ''
+    const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : ''
+
+    if (name.length < 2 || name.length > 80) {
+        return res.status(400).json({ message: 'Name must be between 2 and 80 characters.' })
+    }
+    if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
+    if (mobile && (!/^\+?[0-9\s().-]+$/.test(mobile) || mobile.replace(/\D/g, '').length < 7 || mobile.replace(/\D/g, '').length > 15)) {
+        return res.status(400).json({ message: 'Enter a valid mobile number with 7 to 15 digits.' })
+    }
+    if (bio.length > 250) return res.status(400).json({ message: 'Bio must be 250 characters or fewer.' })
+    if (avatarUrl && (!avatarUrl.startsWith('https://res.cloudinary.com/') || avatarUrl.length > 2048)) {
+        return res.status(400).json({ message: 'Choose a valid Cloudinary profile photo.' })
+    }
+
+    try {
+        const user = await User.findByIdAndUpdate(
+            req.authUser.id, { name, email, mobile, bio, avatarUrl }, { new: true, runValidators: true },
+        )
+        return res.json({ message: 'Profile updated successfully.', user: publicUser(user) })
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(409).json({ message: 'That email address is already in use.' })
+        }
+        throw error
+    }
+})
+
+router.patch('/password', requireSession, async(req, res) => {
+    const currentPassword = req.body?.currentPassword
+    const newPassword = req.body?.newPassword
+    const user = await User.findById(req.authUser.id).select('+passwordHash')
+
+    if (typeof currentPassword !== 'string' || !(await passwordMatches(currentPassword, user.passwordHash))) {
+        return res.status(400).json({ message: 'Current password is incorrect.' })
+    }
+    if (!validPassword(newPassword)) {
+        return res.status(400).json({ message: 'New password must be between 8 and 128 characters.' })
+    }
+    if (currentPassword === newPassword) {
+        return res.status(400).json({ message: 'Choose a new password different from your current one.' })
+    }
+
+    user.passwordHash = await hashPassword(newPassword)
+    await user.save()
+    for (const [token, session] of sessions) {
+        if (session.userId === String(user.id) && token !== req.sessionToken) sessions.delete(token)
+    }
+    return res.json({ message: 'Password updated successfully.' })
+})
+
+router.post('/logout', requireSession, (req, res) => {
+    sessions.delete(req.sessionToken)
+    return res.json({ message: 'Signed out successfully.' })
+})
+
+module.exports = router
