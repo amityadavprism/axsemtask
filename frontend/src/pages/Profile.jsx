@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-
-const API = import.meta.env.VITE_API_URL || '/api';
+import { apiRequest } from '../api';
 
 function Profile({ user, token, onUpdate, onLogout }) {
   const [name, setName] = useState(user.name || '');
@@ -26,8 +25,7 @@ function Profile({ user, token, onUpdate, onLogout }) {
   }, [passwordOpen]);
 
   async function save(values = { name, email, mobile, bio, avatarUrl }) {
-    const response = await fetch(`${API}/auth/me`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(values) });
-    const data = await response.json();
+    const { response, data } = await apiRequest('/auth/me', { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(values) });
     if (!response.ok) throw new Error(data.message || 'Could not update your profile.');
     onUpdate(data.user); return data.user;
   }
@@ -43,8 +41,7 @@ function Profile({ user, token, onUpdate, onLogout }) {
     setError(''); setMessage(''); setBusy(true);
     try {
       if (!file.type.startsWith('image/') || file.size > 5 * 1024 * 1024) throw new Error('Choose an image smaller than 5 MB.');
-      const signatureResponse = await fetch(`${API}/auth/cloudinary-signature`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
-      const signed = await signatureResponse.json();
+      const { response: signatureResponse, data: signed } = await apiRequest('/auth/cloudinary-signature', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
       if (!signatureResponse.ok) throw new Error(signed.message || 'Could not prepare the photo upload.');
       const form = new FormData(); form.append('file', file); form.append('api_key', signed.apiKey); form.append('timestamp', signed.timestamp); form.append('folder', signed.folder); form.append('signature', signed.signature);
       const upload = await fetch(`https://api.cloudinary.com/v1_1/${signed.cloudName}/image/upload`, { method: 'POST', body: form });
@@ -60,8 +57,7 @@ function Profile({ user, token, onUpdate, onLogout }) {
     if (newPassword !== confirmPassword) { setPasswordError('New passwords do not match.'); return; }
     setPasswordBusy(true);
     try {
-      const response = await fetch(`${API}/auth/password`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ currentPassword, newPassword }) });
-      const data = await response.json();
+      const { response, data } = await apiRequest('/auth/password', { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ currentPassword, newPassword }) });
       if (!response.ok) throw new Error(data.message || 'Could not update password.');
       setPasswordOpen(false); setCurrentPassword(''); setNewPassword(''); setConfirmPassword('');
       setMessage('Password updated. Please sign in again.');

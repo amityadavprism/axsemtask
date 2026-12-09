@@ -2,8 +2,7 @@ import { useEffect, useState } from 'react';
 import Dashboard from './Dashboard';
 import Login from './Login';
 import Register from './Register';
-
-const API = import.meta.env.VITE_API_URL || '/api';
+import { apiRequest } from './api';
 
 export function ProtectedRoute({ session, children, role }) {
   if (!session) return <LoginScreen />;
@@ -31,9 +30,8 @@ function App() {
     const user = JSON.parse(localStorage.getItem('orbit-user') || 'null');
     const token = localStorage.getItem('orbit-token');
     if (!user || !token) { setLoading(false); return; }
-    fetch(`${API}/auth/me`, { headers: { Authorization: `Bearer ${token}` } })
-      .then(async (response) => {
-        const data = await response.json();
+    apiRequest('/auth/me', { headers: { Authorization: `Bearer ${token}` } })
+      .then(({ response, data }) => {
         if (!response.ok) throw new Error(data.message);
         const next = { user: data.user, token };
         localStorage.setItem('orbit-user', JSON.stringify(data.user));

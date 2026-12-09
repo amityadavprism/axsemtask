@@ -3,8 +3,7 @@ import Navbar from './components/Navbar';
 import Sidebar from './components/Sidebar';
 import Home from './pages/Home';
 import Profile from './pages/Profile';
-
-const API = import.meta.env.VITE_API_URL || '/api';
+import { apiRequest } from './api';
 
 function Dashboard({ user, token, path, navigate, onUpdate, onLogout }) {
   const [menuOpen, setMenuOpen] = useState(true);
@@ -21,19 +20,19 @@ function Dashboard({ user, token, path, navigate, onUpdate, onLogout }) {
   async function search(event) {
     event.preventDefault(); setSearching(true);
     try {
-      const response = await fetch(`${API}/auth/search?q=${encodeURIComponent(query)}`, { headers: { Authorization: `Bearer ${token}` } });
-      const data = await response.json(); setResults(response.ok ? data.users : []);
+      const { response, data } = await apiRequest(`/auth/search?q=${encodeURIComponent(query)}`, { headers: { Authorization: `Bearer ${token}` } });
+      setResults(response.ok ? data.users : []);
     } finally { setSearching(false); }
   }
   async function signOut() {
-    try { await fetch(`${API}/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }); } finally { onLogout(); }
+    try { await apiRequest('/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }); } finally { onLogout(); }
   }
 
   const activePage = path === '/profile' ? 'profile' : path === '/admin' ? 'admin' : 'home';
   useEffect(() => {
     if (activePage !== 'admin') return;
-    fetch(`${API}/auth/admin`, { headers: { Authorization: `Bearer ${token}` } })
-      .then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(data.message); setAdminMessage(data.message); })
+    apiRequest('/auth/admin', { headers: { Authorization: `Bearer ${token}` } })
+      .then(({ response, data }) => { if (!response.ok) throw new Error(data.message); setAdminMessage(data.message); })
       .catch((error) => setAdminMessage(error.message));
   }, [activePage, token]);
   return <div className={`app-shell theme-${theme}`}>

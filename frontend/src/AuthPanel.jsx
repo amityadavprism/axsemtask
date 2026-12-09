@@ -1,6 +1,5 @@
 import { useState } from "react";
-
-const API = import.meta.env.VITE_API_URL || "/api";
+import { apiRequest } from './api';
 
 function AuthPanel({ mode, onSuccess, onSwitch }) {
   const [step, setStep] = useState("form");
@@ -15,12 +14,11 @@ function AuthPanel({ mode, onSuccess, onSwitch }) {
   const registering = mode === "signup";
 
   async function post(path, body) {
-    const response = await fetch(`${API}/auth/${path}`, {
+    const { response, data } = await apiRequest(`/auth/${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await response.json();
     if (!response.ok) {
       const requestError = new Error(data.message || "Request failed.");
       requestError.code = data.code;
