@@ -31,6 +31,12 @@ const userSchema = new mongoose.Schema({
         maxlength: 2048,
         default: '',
     },
+    avatarPublicId: {
+        type: String,
+        trim: true,
+        maxlength: 512,
+        default: '',
+    },
     mobile: {
         type: String,
         trim: true,

@@ -7,6 +7,7 @@ function Profile({ user, token, onUpdate, onLogout }) {
   const [mobile, setMobile] = useState(user.mobile || '');
   const [bio, setBio] = useState(user.bio || '');
   const [avatarUrl, setAvatarUrl] = useState(user.avatarUrl || '');
+  const [avatarPublicId, setAvatarPublicId] = useState(user.avatarPublicId || '');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -24,7 +25,7 @@ function Profile({ user, token, onUpdate, onLogout }) {
     return () => window.removeEventListener('keydown', closeOnEscape);
   }, [passwordOpen]);
 
-  async function save(values = { name, email, mobile, bio, avatarUrl }) {
+  async function save(values = { name, email, mobile, bio, avatarUrl, avatarPublicId }) {
     const { response, data } = await apiRequest('/auth/me', { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(values) });
     if (!response.ok) throw new Error(data.message || 'Could not update your profile.');
     onUpdate(data.user); return data.user;
@@ -47,10 +48,19 @@ function Profile({ user, token, onUpdate, onLogout }) {
       const upload = await fetch(`https://api.cloudinary.com/v1_1/${signed.cloudName}/image/upload`, { method: 'POST', body: form });
       const uploaded = await upload.json();
       if (!upload.ok) throw new Error(uploaded.error?.message || 'Photo upload failed.');
-      const updated = await save({ name, email, mobile, bio, avatarUrl: uploaded.secure_url });
-      setAvatarUrl(updated.avatarUrl); setMessage('Profile photo updated.');
+      const updated = await save({ name, email, mobile, bio, avatarUrl: uploaded.secure_url, avatarPublicId: uploaded.public_id });
+      setAvatarUrl(updated.avatarUrl); setAvatarPublicId(updated.avatarPublicId); setMessage('Profile photo updated.');
     } catch (e) { setError(e.message || 'Photo upload failed.'); }
     finally { setBusy(false); event.target.value = ''; }
+  }
+  async function removePhoto() {
+    setError(''); setMessage(''); setBusy(true);
+    try {
+      const { response, data } = await apiRequest('/auth/avatar', { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+      if (!response.ok) throw new Error(data.message || 'Could not remove your profile photo.');
+      setAvatarUrl(''); setAvatarPublicId(''); onUpdate(data.user); setMessage(data.message);
+    } catch (e) { setError(e.message || 'Could not remove your profile photo.'); }
+    finally { setBusy(false); }
   }
   async function updatePassword(event) {
     event.preventDefault(); setPasswordError('');
@@ -67,7 +77,7 @@ function Profile({ user, token, onUpdate, onLogout }) {
   }
 
   return <div className="profile-page"><div className="page-heading"><p className="eyebrow">ACCOUNT</p><h1>Your profile</h1><p>Manage your personal details.</p></div><section className="content-card profile-card">
-    <div className="profile-photo-row"><div className="large-avatar">{avatarUrl ? <img src={avatarUrl} alt="Profile" /> : name.slice(0, 1).toUpperCase()}</div><div><strong>{name}</strong><p>JPG or PNG, up to 5 MB</p><label className="secondary-button">{busy ? 'Uploading…' : 'Change photo'}<input className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={changePhoto} disabled={busy} /></label></div></div>
+    <div className="profile-photo-row"><div className="large-avatar">{avatarUrl ? <img src={avatarUrl} alt="Profile" /> : name.slice(0, 1).toUpperCase()}</div><div><strong>{name}</strong><p>JPG or PNG, up to 5 MB</p><div className="profile-photo-actions"><label className="secondary-button">{busy ? 'Uploading…' : 'Change photo'}<input className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={changePhoto} disabled={busy} /></label>{avatarUrl && <button className="secondary-button" type="button" onClick={removePhoto} disabled={busy}>Remove photo</button>}</div></div></div>
     <div className="profile-summary"><div><span>Email address</span><strong>{email || 'Not added'}</strong></div><div><span>Phone number</span><strong>{mobile || 'Not added'}</strong></div></div>
     <form className="profile-form" onSubmit={saveProfile}><label>Full name<input value={name} onChange={(e) => setName(e.target.value)} minLength={2} maxLength={80} required /></label><label>Email address<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required /></label><label>Phone number<input type="tel" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder="Add a phone number" maxLength={20} /></label><label>About<textarea value={bio} onChange={(e) => setBio(e.target.value)} rows={4} maxLength={250} placeholder="A few words about you" /></label><div className="form-footer">{message && <span className="success-text" role="status">{message}</span>}{error && <span className="error-text" role="alert">{error}</span>}<button className="primary-button" disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</button></div></form>
     <div className="password-section"><div><strong>Password</strong><p>Update your account password.</p></div><button type="button" className="secondary-button" onClick={() => { setPasswordError(''); setPasswordOpen(true); }}>Change password</button></div>

@@ -112,6 +112,7 @@ function publicUser(user) {
         email: user.email,
         role: user.role || 'user',
         avatarUrl: user.avatarUrl || '',
+        avatarPublicId: user.avatarPublicId || '',
         mobile: user.mobile || '',
         bio: user.bio || '',
         createdAt: user.createdAt,
@@ -336,6 +337,37 @@ router.post('/cloudinary-signature', requireSession, (req, res) => {
     return res.json({ cloudName, apiKey, timestamp, folder, signature })
 })
 
+router.delete('/avatar', requireSession, async(req, res) => {
+    const { CLOUDINARY_CLOUD_NAME: cloudName, CLOUDINARY_API_KEY: apiKey, CLOUDINARY_API_SECRET: apiSecret } = process.env
+    const publicId = req.authUser.avatarPublicId || ''
+
+    if (publicId && publicId.startsWith(`profile-photos/${req.authUser.id}/`)) {
+        if (!cloudName || !apiKey || !apiSecret) {
+            return res.status(503).json({ message: 'Cloudinary is not configured on the backend.' })
+        }
+
+        const timestamp = Math.floor(Date.now() / 1000)
+        const signature = crypto.createHash('sha1')
+            .update(`public_id=${publicId}&timestamp=${timestamp}${apiSecret}`)
+            .digest('hex')
+        const body = new URLSearchParams({ api_key: apiKey, public_id: publicId, timestamp: String(timestamp), signature })
+        const cloudResponse = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/destroy`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body,
+        })
+        const cloudResult = await cloudResponse.json()
+        if (!cloudResponse.ok || !['ok', 'not found'].includes(cloudResult.result)) {
+            return res.status(502).json({ message: 'Could not remove the Cloudinary photo. Please try again.' })
+        }
+    }
+
+    req.authUser.avatarUrl = ''
+    req.authUser.avatarPublicId = ''
+    await req.authUser.save()
+    return res.json({ message: 'Profile photo removed.', user: publicUser(req.authUser) })
+})
+
 router.post('/verify-email', async(req, res) => {
     const body = req.body || {}
     const email = normalizeEmail(body.email)
@@ -415,6 +447,7 @@ router.patch('/me', requireSession, async(req, res) => {
     const mobile = typeof body.mobile === 'string' ? body.mobile.trim() : ''
     const bio = typeof body.bio === 'string' ? body.bio.trim() : ''
     const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : ''
+    const avatarPublicId = typeof body.avatarPublicId === 'string' ? body.avatarPublicId.trim() : ''
 
     if (name.length < 2 || name.length > 80) {
         return res.status(400).json({ message: 'Name must be between 2 and 80 characters.' })
@@ -427,10 +460,13 @@ router.patch('/me', requireSession, async(req, res) => {
     if (avatarUrl && (!avatarUrl.startsWith('https://res.cloudinary.com/') || avatarUrl.length > 2048)) {
         return res.status(400).json({ message: 'Choose a valid Cloudinary profile photo.' })
     }
+    if (avatarPublicId && (!avatarPublicId.startsWith(`profile-photos/${req.authUser.id}/`) || avatarPublicId.length > 512)) {
+        return res.status(400).json({ message: 'Choose a valid Cloudinary profile photo.' })
+    }
 
     try {
         const user = await User.findByIdAndUpdate(
-            req.authUser.id, { name, email, mobile, bio, avatarUrl }, { new: true, runValidators: true },
+            req.authUser.id, { name, email, mobile, bio, avatarUrl, avatarPublicId }, { new: true, runValidators: true },
         )
         return res.json({ message: 'Profile updated successfully.', user: publicUser(user) })
     } catch (error) {
@@ -442,8 +478,9 @@ router.patch('/me', requireSession, async(req, res) => {
 })
 
 router.patch('/password', requireSession, async(req, res) => {
-    const currentPassword = req.body ? .currentPassword
-    const newPassword = req.body ? .newPassword
+    const body = req.body || {}
+    const currentPassword = body.currentPassword
+    const newPassword = body.newPassword
     const user = await User.findById(req.authUser.id).select('+passwordHash')
 
     if (typeof currentPassword !== 'string' || !(await passwordMatches(currentPassword, user.passwordHash))) {

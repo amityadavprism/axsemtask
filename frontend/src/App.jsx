@@ -61,7 +61,7 @@ function App() {
   }
 
   if (loading) return <div className="loading-screen">Loading…</div>;
-  if (!session) return <main className="auth-wrap"><nav className="auth-nav"><button onClick={() => setMode('login')}>Sign in</button><button onClick={() => setMode('register')}>Create account</button></nav>{mode === 'register' ? <Register onSuccess={handleLogin} onSwitch={() => setMode('login')} /> : <Login onSuccess={handleLogin} onSwitch={() => setMode('register')} />}</main>;
+  if (!session) return <main className="auth-wrap">{mode === 'register' ? <Register onSuccess={handleLogin} onSwitch={() => setMode('login')} /> : <Login onSuccess={handleLogin} onSwitch={() => setMode('register')} />}</main>;
 
   return <ProtectedRoute session={session} role={path === '/admin' ? 'admin' : undefined}><Dashboard user={session.user} token={session.token} path={path} navigate={navigate} onUpdate={handleUpdate} onLogout={handleLogout} /></ProtectedRoute>;
 }
