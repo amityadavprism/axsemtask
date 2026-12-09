@@ -55,7 +55,7 @@ async function sendWithGmailApi(message) {
     }
 
     const mimeMessage = [
-        `From: Orbit <${process.env.GMAIL_USER}>`,
+        `From: Axsem Task <${process.env.GMAIL_USER}>`,
         `To: ${message.to}`,
         `Subject: ${message.subject}`,
         'MIME-Version: 1.0',
@@ -149,19 +149,15 @@ async function sendOtp(email, purpose) {
     const key = otpKey(email, purpose)
     const code = String(crypto.randomInt(0, 10000)).padStart(4, '0')
     await OtpRequest.create({ email, expiresAt: new Date(now + 15 * 60 * 1000) })
-    await OtpChallenge.findOneAndUpdate(
-        { email, purpose },
-        { hash: hashOtp(key, code), expiresAt: new Date(now + otpLifetime), attempts: 0 },
-        { upsert: true, new: true, setDefaultsOnInsert: true },
-    )
+    await OtpChallenge.findOneAndUpdate({ email, purpose }, { hash: hashOtp(key, code), expiresAt: new Date(now + otpLifetime), attempts: 0 }, { upsert: true, new: true, setDefaultsOnInsert: true }, )
 
     const message = {
-            from: process.env.MAIL_FROM || `Orbit <${process.env.GMAIL_USER}>`,
-            to: email,
-            subject: purpose === 'verify' ? 'Verify your Orbit email' : 'Reset your Orbit password',
-            text: `Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is ${code}. It expires in 10 minutes.`,
-            html: `<p>Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is:</p><p style="font-size:24px;font-weight:bold;letter-spacing:6px">${code}</p><p>This code expires in 10 minutes.</p>`,
-        }
+        from: process.env.MAIL_FROM || `Axsem Task <${process.env.GMAIL_USER}>`,
+        to: email,
+        subject: purpose === 'verify' ? 'Verify your Axsem Task email' : 'Reset your Axsem Task password',
+        text: `Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is ${code}. It expires in 10 minutes.`,
+        html: `<p>Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is:</p><p style="font-size:24px;font-weight:bold;letter-spacing:6px">${code}</p><p>This code expires in 10 minutes.</p>`,
+    }
 
     try {
         if (gmailOAuthReady) {
@@ -446,8 +442,8 @@ router.patch('/me', requireSession, async(req, res) => {
 })
 
 router.patch('/password', requireSession, async(req, res) => {
-    const currentPassword = req.body?.currentPassword
-    const newPassword = req.body?.newPassword
+    const currentPassword = req.body ? .currentPassword
+    const newPassword = req.body ? .newPassword
     const user = await User.findById(req.authUser.id).select('+passwordHash')
 
     if (typeof currentPassword !== 'string' || !(await passwordMatches(currentPassword, user.passwordHash))) {
