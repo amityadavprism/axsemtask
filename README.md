@@ -1,23 +1,44 @@
-# Orbit OTP sign-in
+# Orbit
 
-A React/Vite registration and sign-in screen backed by an Express API. Accounts are created and authenticated with a six-digit email OTP; there are no passwords.
+React/Vite dashboard with MongoDB-backed email verification, sign-in, password reset, role-based access, Cloudinary profile photos, and Gmail OAuth2 email delivery.
 
 ## Run locally
 
-Open two terminals from the project folder:
+Use two terminals from the project root:
 
-```powershell
-cd backend
-npm run dev
+```sh
+npm --prefix backend install
+npm --prefix frontend install
+npm run dev:backend
 ```
 
-```powershell
-cd frontend
-npm run dev
+In the second terminal:
+
+```sh
+npm run dev:frontend
 ```
 
-Open the Vite URL printed in the frontend terminal. Vite proxies `/api` requests to `http://localhost:5000`.
+Set the backend values in `backend/.env`. The Vite development server proxies `/api` to `http://localhost:5000`.
 
-In local development, the API returns a preview code and the UI displays it so the flow works without email credentials. Users and codes are held in memory, so restarting the backend clears them. Before production, configure an email delivery provider and persistent user storage; production mode currently refuses OTP requests until email delivery is implemented.
+## Deploy to Vercel
 
-The API supports `GET /api/health`, `POST /api/auth/request-otp`, and `POST /api/auth/verify-otp`.
+Import the repository into Vercel with the **project root** as the Root Directory. `vercel.json` builds the frontend and routes API calls to the serverless function under `api/`; client-side paths such as `/dashboard`, `/profile`, and `/admin` load through the SPA fallback.
+
+Add these environment variables in Vercel Project Settings for Production and Preview as needed:
+
+- `MONGO_URI`
+- `ADMIN_EMAILS` (comma-separated email addresses to promote to admin)
+- `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`
+- `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, `GMAIL_USER`
+- `OTP_SECRET` (optional; if omitted, a stable key is derived from `MONGO_URI`)
+- `VITE_API_URL=/api` (optional; this is the frontend default)
+
+Do not add secrets with a `VITE_` prefix. Only browser-safe configuration belongs in frontend variables. The Cloudinary API secret stays in the serverless API.
+
+MongoDB must accept connections from the deployed Vercel function. Vercel does not load local `.env` files; configure the values in Project Settings, then redeploy after changing them.
+
+## Build locally
+
+```sh
+npm run build
+```

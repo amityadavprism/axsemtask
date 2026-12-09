@@ -4,15 +4,15 @@ const express = require('express')
 const nodemailer = require('nodemailer')
 const { createHash } = require('node:crypto')
 const User = require('../model/UserModel')
+const Session = require('../model/SessionModel')
+const OtpChallenge = require('../model/OtpChallengeModel')
+const OtpRequest = require('../model/OtpRequestModel')
 
 const router = express.Router()
 const scrypt = promisify(crypto.scrypt)
-const sessions = new Map()
-const otpChallenges = new Map()
-const otpRequests = new Map()
 const sessionLifetime = 7 * 24 * 60 * 60 * 1000
 const otpLifetime = 10 * 60 * 1000
-const otpSecret = process.env.OTP_SECRET || crypto.randomBytes(32).toString('hex')
+const otpSecret = process.env.OTP_SECRET || process.env.MONGO_URI || crypto.randomBytes(32).toString('hex')
 const gmailOAuthReady = Boolean(process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET && process.env.GMAIL_REFRESH_TOKEN && process.env.GMAIL_USER)
 const smtpReady = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS && process.env.MAIL_FROM)
 const mailer = gmailOAuthReady ? nodemailer.createTransport({
@@ -71,9 +71,13 @@ function publicUser(user) {
     }
 }
 
-function createSession(userId) {
+async function createSession(userId) {
     const token = crypto.randomBytes(32).toString('hex')
-    sessions.set(token, { userId: String(userId), expiresAt: Date.now() + sessionLifetime })
+    await Session.create({
+        userId,
+        tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
+        expiresAt: new Date(Date.now() + sessionLifetime),
+    })
     return token
 }
 
@@ -87,8 +91,9 @@ function hashOtp(key, code) {
 
 async function sendOtp(email, purpose) {
     const now = Date.now()
-    const recent = (otpRequests.get(email) || []).filter((time) => now - time < 15 * 60 * 1000)
-    if (recent.length >= 5) {
+    const requestWindowStart = new Date(now - 15 * 60 * 1000)
+    const requestCount = await OtpRequest.countDocuments({ email, createdAt: { $gt: requestWindowStart } })
+    if (requestCount >= 5) {
         const error = new Error('Too many codes requested. Please try again in 15 minutes.')
         error.status = 429
         throw error
@@ -96,9 +101,12 @@ async function sendOtp(email, purpose) {
 
     const key = otpKey(email, purpose)
     const code = String(crypto.randomInt(0, 10000)).padStart(4, '0')
-    otpChallenges.set(key, { hash: hashOtp(key, code), expiresAt: now + otpLifetime, attempts: 0 })
-    recent.push(now)
-    otpRequests.set(email, recent)
+    await OtpRequest.create({ email, expiresAt: new Date(now + 15 * 60 * 1000) })
+    await OtpChallenge.findOneAndUpdate(
+        { email, purpose },
+        { hash: hashOtp(key, code), expiresAt: new Date(now + otpLifetime), attempts: 0 },
+        { upsert: true, new: true, setDefaultsOnInsert: true },
+    )
 
     try {
         await mailer.sendMail({
@@ -109,21 +117,21 @@ async function sendOtp(email, purpose) {
             html: `<p>Your ${purpose === 'verify' ? 'email verification' : 'password reset'} code is:</p><p style="font-size:24px;font-weight:bold;letter-spacing:6px">${code}</p><p>This code expires in 10 minutes.</p>`,
         })
     } catch (error) {
-        otpChallenges.delete(key)
+        await OtpChallenge.deleteOne({ email, purpose })
         throw error
     }
 }
 
-function verifyOtp(email, purpose, code) {
+async function verifyOtp(email, purpose, code) {
     const key = otpKey(email, purpose)
-    const challenge = otpChallenges.get(key)
+    const challenge = await OtpChallenge.findOne({ email, purpose })
     if (!challenge) return { error: 'Request a new 4-digit code first.' }
-    if (Date.now() > challenge.expiresAt) {
-        otpChallenges.delete(key)
+    if (Date.now() > challenge.expiresAt.getTime()) {
+        await OtpChallenge.deleteOne({ _id: challenge._id })
         return { error: 'That code has expired. Request a new one.' }
     }
     if (challenge.attempts >= 5) {
-        otpChallenges.delete(key)
+        await OtpChallenge.deleteOne({ _id: challenge._id })
         return { error: 'Too many incorrect attempts. Request a new code.' }
     }
 
@@ -131,31 +139,33 @@ function verifyOtp(email, purpose, code) {
     const providedHash = hashOtp(key, code)
     if (!crypto.timingSafeEqual(providedHash, challenge.hash)) {
         if (challenge.attempts >= 5) {
-            otpChallenges.delete(key)
+            await OtpChallenge.deleteOne({ _id: challenge._id })
             return { error: 'Too many incorrect attempts. Request a new code.' }
         }
+        await challenge.save()
         return { error: 'That code is incorrect. Check it and try again.' }
     }
-    otpChallenges.delete(key)
+    await OtpChallenge.deleteOne({ _id: challenge._id })
     return { verified: true }
 }
 
 async function requireSession(req, res, next) {
     const authorization = req.get('authorization') || ''
     const token = authorization.replace(/^Bearer\s+/i, '')
-    const session = token && sessions.get(token)
-    if (!session || Date.now() > session.expiresAt) {
-        if (token) sessions.delete(token)
+    const tokenHash = token ? crypto.createHash('sha256').update(token).digest('hex') : ''
+    const session = tokenHash ? await Session.findOne({ tokenHash, expiresAt: { $gt: new Date() } }) : null
+    if (!session) {
+        if (tokenHash) await Session.deleteOne({ tokenHash })
         return res.status(401).json({ message: 'Please sign in again to continue.' })
     }
 
     const user = await User.findById(session.userId)
     if (!user) {
-        sessions.delete(token)
+        await Session.deleteOne({ _id: session._id })
         return res.status(401).json({ message: 'Please sign in again to continue.' })
     }
     req.authUser = user
-    req.sessionToken = token
+    req.sessionId = session._id
     return next()
 }
 
@@ -236,7 +246,7 @@ router.post('/login', async(req, res) => {
         await user.save()
     }
 
-    const token = createSession(user.id)
+    const token = await createSession(user.id)
     return res.json({ message: 'Signed in successfully.', user: publicUser(user), token })
 })
 
@@ -275,11 +285,11 @@ router.post('/verify-email', async(req, res) => {
     if (!emailIsValid(email)) return res.status(400).json({ message: 'Enter a valid email address.' })
     if (!/^\d{4}$/.test(code)) return res.status(400).json({ message: 'Enter the 4-digit verification code.' })
 
-    const result = verifyOtp(email, 'verify', code)
+    const result = await verifyOtp(email, 'verify', code)
     if (!result.verified) return res.status(400).json({ message: result.error })
     const user = await User.findOneAndUpdate({ email }, { emailVerified: true }, { new: true })
     if (!user) return res.status(400).json({ message: 'No account found for this email. Create an account first.' })
-    const token = createSession(user.id)
+    const token = await createSession(user.id)
     return res.json({ message: 'Email verified successfully.', user: publicUser(user), token })
 })
 
@@ -330,15 +340,13 @@ router.post('/reset-password', async(req, res) => {
         return res.status(400).json({ message: 'Password must be between 8 and 128 characters.' })
     }
 
-    const result = verifyOtp(email, 'reset', code)
+    const result = await verifyOtp(email, 'reset', code)
     if (!result.verified) return res.status(400).json({ message: result.error })
     const user = await User.findOne({ email, emailVerified: true })
     if (!user) return res.status(400).json({ message: 'Could not reset password for this account.' })
     user.passwordHash = await hashPassword(password)
     await user.save()
-    for (const [token, session] of sessions) {
-        if (session.userId === String(user.id)) sessions.delete(token)
-    }
+    await Session.deleteMany({ userId: user._id })
     return res.json({ message: 'Password reset successfully. Sign in with your new password.' })
 })
 
@@ -392,15 +400,13 @@ router.patch('/password', requireSession, async(req, res) => {
 
     user.passwordHash = await hashPassword(newPassword)
     await user.save()
-    for (const [token, session] of sessions) {
-        if (session.userId === String(user.id) && token !== req.sessionToken) sessions.delete(token)
-    }
+    await Session.deleteMany({ userId: user._id, _id: { $ne: req.sessionId } })
     return res.json({ message: 'Password updated successfully.' })
 })
 
 router.post('/logout', requireSession, (req, res) => {
-    sessions.delete(req.sessionToken)
-    return res.json({ message: 'Signed out successfully.' })
+    return Session.deleteOne({ _id: req.sessionId })
+        .then(() => res.json({ message: 'Signed out successfully.' }))
 })
 
 module.exports = router
